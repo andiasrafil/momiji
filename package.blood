@@ -1,0 +1,5 @@
+Package {
+    name: "momiji"
+    version: "0.1.0"
+    entry: "momiji.main"
+}

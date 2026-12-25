@@ -1,0 +1,324 @@
+namespace momiji
+
+pub const VERSION: str = "0.1.0-blood"
+
+pub struct UiElement {
+    ref_id: str,
+    role: str,
+    id: str,
+    label: str,
+    x1: i64,
+    y1: i64,
+    x2: i64,
+    y2: i64,
+    enabled: bool,
+}
+
+@overflow(wrap)
+pub fn djb2_hash(s: str) -> u64 {
+    let h: u64 = 5381u64
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b: u64 = s.byte(i).to_u64()
+        h = ((h << 5u64) + h) + b
+        i = i + 1u64
+    }
+    h
+}
+
+pub fn deterministic_port(name: str, base: u64) -> u64 {
+    base + (djb2_hash(name) % 1000u64)
+}
+
+fn out_ln(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+fn run_cmd(program: str, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: move args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    std.sys.Process.run_status(cmd)?
+}
+
+fn cmd_version() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    out_ln("bonsai $VERSION")?
+}
+
+fn cmd_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    out_ln("bonsai $VERSION (Blood experimental prototype)")?
+    out_ln("Commands:")?
+    out_ln("  version")?
+    out_ln("  worktree list | worktree port <name>")?
+    out_ln("  sim slim --platform ios --dry-run")?
+    out_ln("  ui snapshot --target <id> --from-xml <file> [--interactive]")?
+    out_ln("  doctor")?
+}
+
+fn strip_prefix_str(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) {
+        let start = prefix.len()
+        let end = s.len()
+        s[start..end].clone()
+    } else {
+        s.clone()
+    }
+}
+
+fn basename_str(p: str) -> str {
+    let parts = p.split("/")
+    let n = parts.len()
+    if n == 0u64 {
+        p.clone()
+    } else {
+        parts[n - 1u64].clone()
+    }
+}
+
+fn cmd_worktree_list() needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let args: Vec<str> = []
+    args.push("worktree")
+    args.push("list")
+    args.push("--porcelain")
+    let res = run_cmd("git", move args)?
+    let lines = res.stdout.lines()
+    let cur_path = ""
+    let cur_branch = "(detached)"
+    out_ln("WORKTREE                   BRANCH                     PORT   PATH")?
+    out_ln("--------------------------------------------------------------------------")?
+    for line in lines {
+        if line.starts_with("worktree ") {
+            if !cur_path.is_empty() {
+                let name = basename_str(cur_path)
+                let port = deterministic_port(name, 3000u64)
+                out_ln("$name  $cur_branch  $port  $cur_path")?
+            }
+            cur_path = strip_prefix_str(line, "worktree ")
+            cur_branch = "(detached)"
+        } else if line.starts_with("branch ") {
+            let b = strip_prefix_str(line, "branch ")
+            cur_branch = strip_prefix_str(b, "refs/heads/")
+        }
+    }
+    if !cur_path.is_empty() {
+        let name = basename_str(cur_path)
+        let port = deterministic_port(name, 3000u64)
+        out_ln("$name  $cur_branch  $port  $cur_path")?
+    }
+}
+
+fn cmd_sim_slim_dry_run() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    out_ln("[dry-run] iOS Simulator Dynamic Core Allowlist (Blood)")?
+    out_ln("  Keep core: SpringBoard, backboardd, launchd_sim, UIKit, Metal, CoreSimulator, testmanagerd, installd, lsd, securityd, configd, mDNSResponder, MobileContainerManager, Accessibility")?
+    out_ln("  Unload non-core daemons (~150+ services) -> estimated -45% to -60% phys_footprint")?
+}
+
+fn extract_xml_attr(tag: str, attr: str) -> str {
+    let needle = "$attr=\""
+    try {
+        let pos = tag.find(needle)?
+        let val_start = pos + needle.len()
+        let val_end = tag.find_from("\"", val_start)?
+        tag[val_start..val_end].clone()
+    } catch {
+        std.NotFound { .. } => ""
+    }
+}
+
+fn parse_bounds(raw: str) -> (i64, i64, i64, i64) {
+    // Format: [x1,y1][x2,y2]
+    let cleaned = raw.replace("][", ",").replace("[", "").replace("]", "")
+    let parts = cleaned.split(",")
+    if parts.len() != 4u64 {
+        return (0i64, 0i64, 0i64, 0i64)
+    }
+    let x1 = try { std.num.parse_i64(parts[0u64])? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+    let y1 = try { std.num.parse_i64(parts[1u64])? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+    let x2 = try { std.num.parse_i64(parts[2u64])? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+    let y2 = try { std.num.parse_i64(parts[3u64])? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+    (x1, y1, x2, y2)
+}
+
+pub fn parse_android_xml(xml: str, interactive_only: bool) -> Vec<UiElement> {
+    let out: Vec<UiElement> = []
+    let idx: u64 = 1u64
+    let pos: u64 = 0u64
+    let n: u64 = xml.len()
+    while pos < n {
+        let found_start = try { xml.find_from("<node ", pos)? } catch { std.NotFound { .. } => n }
+        if found_start >= n {
+            break
+        }
+        let found_end = try { xml.find_from(">", found_start)? } catch { std.NotFound { .. } => n }
+        if found_end >= n {
+            break
+        }
+        let tag = xml[found_start..(found_end + 1u64)].clone()
+        pos = found_end + 1u64
+
+        let cls = extract_xml_attr(tag, "class")
+        let res_id = extract_xml_attr(tag, "resource-id")
+        let text = extract_xml_attr(tag, "text")
+        let desc = extract_xml_attr(tag, "content-desc")
+        let clickable = extract_xml_attr(tag, "clickable") == "true"
+        let focusable = extract_xml_attr(tag, "focusable") == "true"
+        let enabled = extract_xml_attr(tag, "enabled") != "false"
+        let bounds_raw = extract_xml_attr(tag, "bounds")
+        let (x1, y1, x2, y2) = parse_bounds(bounds_raw)
+        if x2 <= x1 || y2 <= y1 {
+            continue
+        }
+
+        let short_id = if res_id.contains(":id/") {
+            let parts = res_id.split(":id/")
+            if parts.len() > 1u64 { parts[1u64].clone() } else { res_id.clone() }
+        } else {
+            res_id.clone()
+        }
+        let label = if !desc.is_empty() { desc.clone() } else { text.clone() }
+        let editable = cls.contains("EditText")
+        let is_inter = clickable || editable || (focusable && (!short_id.is_empty() || !label.is_empty()))
+        if interactive_only && !is_inter {
+            continue
+        }
+        if !interactive_only && !(is_inter || !short_id.is_empty() || !label.is_empty()) {
+            continue
+        }
+
+        let role = if editable {
+            "input"
+        } else if cls.contains("Button") || clickable {
+            "button"
+        } else {
+            "text"
+        }
+
+        let elem = UiElement {
+            ref_id: "@e$idx",
+            role: role.clone(),
+            id: move short_id,
+            label: move label,
+            x1: x1,
+            y1: y1,
+            x2: x2,
+            y2: y2,
+            enabled: enabled,
+        }
+        out.push(move elem)
+        idx = idx + 1u64
+    }
+    out
+}
+
+fn cmd_ui_snapshot(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let from_xml = ""
+    let interactive = false
+    let i: u64 = 2u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i].clone()
+        if a == "--from-xml" && (i + 1u64) < n {
+            from_xml = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--interactive" || a == "-i" {
+            interactive = true
+            i = i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    if from_xml.is_empty() {
+        out_ln("Usage: bonsai-blood ui snapshot --target <id> --from-xml <file> [--interactive]")?
+        return
+    }
+    let xml = std.sys.Fs.read_text(from_xml)?
+    let elems = parse_android_xml(xml, interactive)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    for e in elems {
+        buf.push_str("${e.ref_id}  [${e.role}]")
+        if !e.id.is_empty() {
+            buf.push_str(" id=\"${e.id}\"")
+        }
+        if !e.label.is_empty() {
+            buf.push_str(" label=\"${e.label}\"")
+        }
+        buf.push_str(" bounds=[${e.x1},${e.y1},${e.x2},${e.y2}]\n")
+    }
+    std.sys.Stdio.write_out(buf.view_of())?
+}
+
+fn check_tool(name: str) -> str needs { std.sys.Process } {
+    let args: Vec<str> = []
+    args.push(name.clone())
+    try {
+        let res = run_cmd("which", move args)?
+        match res.status {
+            std.sys.Exit.Code { code } => {
+                if code == 0u8 { "OK (${res.stdout.trim()})" } else { "missing" }
+            }
+            _ => "missing",
+        }
+    } catch {
+        std.sys.IoError { .. } => "missing"
+    }
+}
+
+fn cmd_doctor() needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    out_ln("bonsai $VERSION doctor:")?
+    out_ln("  git:    ${check_tool("git")}")?
+    out_ln("  xcrun:  ${check_tool("xcrun")}")?
+    out_ln("  adb:    ${check_tool("adb")}")?
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() == 0u64 {
+        cmd_help()?
+        return
+    }
+    let sub = args[0u64].clone()
+    if sub == "version" || sub == "--version" || sub == "-v" {
+        cmd_version()?
+    } else if sub == "doctor" {
+        cmd_doctor()?
+    } else if sub == "worktree" || sub == "wt" {
+        if args.len() > 1u64 && args[1u64] == "port" && args.len() > 2u64 {
+            let p = deterministic_port(args[2u64].clone(), 3000u64)
+            out_ln("$p")?
+        } else {
+            cmd_worktree_list()?
+        }
+    } else if sub == "sim" {
+        cmd_sim_slim_dry_run()?
+    } else if sub == "ui" {
+        cmd_ui_snapshot(args)?
+    } else {
+        cmd_help()?
+    }
+}
+
+test "deterministic port" {
+    let p1 = deterministic_port("feat-auth", 3000u64)
+    let p2 = deterministic_port("feat-auth", 3000u64)
+    assert p1 == p2
+    assert p1 >= 3000u64
+    assert p1 < 4000u64
+}
+
+test "parse android xml" {
+    let sample = "<hierarchy><node class=\"android.widget.Button\" resource-id=\"com.app:id/login_btn\" text=\"Sign In\" content-desc=\"\" clickable=\"true\" focusable=\"true\" enabled=\"true\" bounds=\"[10,20][210,80]\"/></hierarchy>"
+    let elems = parse_android_xml(sample, true)
+    assert elems.len() == 1u64
+    assert elems[0u64].ref_id == "@e1"
+    assert elems[0u64].role == "button"
+    assert elems[0u64].id == "login_btn"
+    assert elems[0u64].label == "Sign In"
+    assert elems[0u64].x1 == 10i64
+    assert elems[0u64].y2 == 80i64
+}
