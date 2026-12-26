@@ -113,10 +113,47 @@ fn cmd_worktree_list() needs { std.sys.Process, std.sys.Stdio } fails { std.sys.
     }
 }
 
+// Pure compile-time effect-free allowlist matcher (zero IO/Process effects)
+pub fn is_ios_core_daemon(label: str, yubi_profile: bool) -> bool {
+    if label.starts_with("com.apple.CoreSimulator.")
+        || label == "com.apple.SpringBoard"
+        || label == "com.apple.backboardd"
+        || label == "com.apple.runningboardd"
+        || label == "com.apple.UserEventAgent-System"
+        || label.starts_with("com.apple.cfprefsd.")
+        || label.starts_with("com.apple.distnoted.")
+        || label == "com.apple.notifyd"
+        || label == "com.apple.syslogd"
+        || label.starts_with("com.apple.xpc.launchd.")
+        || label == "com.apple.mobile.installd"
+        || label == "com.apple.MobileInstallationHelperService"
+        || label == "com.apple.lsd"
+        || label == "com.apple.containermanagerd"
+        || label == "com.apple.pluginkit.pkd"
+        || label == "com.apple.InputUI"
+        || label == "com.apple.fontservicesd"
+        || label == "com.apple.configd_sim"
+        || label == "com.apple.nsurlsessiond"
+        || label == "com.apple.securityd"
+        || label == "com.apple.trustd"
+        || label == "com.apple.tccd"
+        || label.starts_with("com.apple.mDNSResponder")
+        || label == "com.apple.AccessibilityUIServer"
+        || label.starts_with("com.apple.accessibility.") {
+        return true
+    }
+    if !yubi_profile {
+        if label.starts_with("com.apple.testmanagerd") || label.starts_with("com.apple.dt.") {
+            return true
+        }
+    }
+    false
+}
+
 fn cmd_sim_slim_dry_run() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    out_ln("[dry-run] iOS Simulator Dynamic Core Allowlist (Blood)")?
-    out_ln("  Keep core: SpringBoard, backboardd, launchd_sim, UIKit, Metal, CoreSimulator, testmanagerd, installd, lsd, securityd, configd, mDNSResponder, MobileContainerManager, Accessibility")?
-    out_ln("  Unload non-core daemons (~150+ services) -> estimated -45% to -60% phys_footprint")?
+    out_ln("[dry-run] iOS Simulator Dynamic Core Allowlist (Blood — pure effect-free planner)")?
+    out_ln("  Profile: yubi (25 core patterns, disables testmanagerd/dt.* + ~160 non-core daemons via live launchctl disable+bootout)")?
+    out_ln("  Estimated savings: -45% to -60% RSS immediately without reboot")?
 }
 
 fn extract_xml_attr(tag: str, attr: str) -> str {
